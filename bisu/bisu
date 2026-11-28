@@ -9,10 +9,10 @@
 ## Have a fresh installation of BISU by copying and pasting the command below
 ## curl -sL https://g.x1-tech.com/bisu-file -o ./bisu && chmod +x ./bisu && sudo ./bisu -f install
 # Define BISU VERSION
-readonly BISU_VERSION="11.0.6000"
+readonly BISU_VERSION="11.0.10000"
 export BISU_VERSION
 # Set BISU's last release date
-readonly BISU_LAST_RELEASE_DATE="2026-05-17Z"
+readonly BISU_LAST_RELEASE_DATE="2026-11-28Z"
 export BISU_LAST_RELEASE_DATE
 # Minimal Bash Version
 readonly BISU_MINIMAL_BASH_VERSION="5.0.0"
@@ -45,8 +45,9 @@ export BISU_VERIFY_SIG=${BISU_VERIFY_SIG:-"true"}
 # Specific Empty Expression
 readonly BISU_EMPTY_EXPR="0x00"
 export BISU_EMPTY_EXPR
-# Set a critical point for adopting awk to Bisu::trim
-export BISU_TRIM_CRITICAL_POINT=102400
+# Set a critical point for big specs (default value is 1048576(bytes), 1M)
+readonly BISU_BIG_SPEC_CRITICAL_POINT=1048576
+export BISU_BIG_SPEC_CRITICAL_POINT
 # Error message prefix
 export BISU_ERROR_MSG_PREFIX="[<fg_orange>Error</fg_orange>] "
 # BISU File URL
@@ -163,7 +164,7 @@ Bisu::isset() {
             ;;
         esac
         # Check if base variable exists
-        if ! declare -p "$name" &>/dev/null; then
+        if ! declare -p "$name" >/dev/null 2>&1; then
             return 1
         fi
         # If an index/key is given, verify it exists in the array
@@ -177,11 +178,33 @@ Bisu::isset() {
     return 0
 }
 
+# Method: Bisu::is_big_spec v1
+Bisu::is_big_spec() {
+    declare -n ref="$1" 2>/dev/null
+    case "$2" in
+    string)
+        ((${#ref} >= BISU_BIG_SPEC_CRITICAL_POINT)) || return 1
+        ;;
+    array)
+        ((${#ref[@]} >= BISU_BIG_SPEC_CRITICAL_POINT)) || return 1
+        ;;
+    auto | *)
+        case $(declare -p -- "$1" 2>/dev/null) in
+        "declare -a "* | "declare -A "*) ((${#ref[@]} >= BISU_BIG_SPEC_CRITICAL_POINT)) || return 1 ;;
+        "declare -- "*) ((${#ref} >= BISU_BIG_SPEC_CRITICAL_POINT)) || return 1 ;;
+        *) return 1 ;;
+        esac
+        ;;
+    esac
+    return 0
+}
+
+# Method: Bisu::trim v3
 # Adaptive, POSIX-aware trim function (UTF-8 friendly, high-performance)
 # Usage: Bisu::trim "string" [chars] [case_insensitive]
 #   chars: characters to trim (default: POSIX space class)
 #   case_insensitive: "true"|"false"
-# Behavior: adaptive threshold controlled by BISU_TRIM_CRITICAL_POINT (non-negative int, default 4096).
+# Behavior: adaptive threshold controlled by BISU_BIG_SPEC_CRITICAL_POINT (non-negative int, default 4096).
 #           For inputs >= threshold the function uses awk (robust for large/UTF-8 data).
 #           For smaller inputs it uses pure-Bash paths for best performance.
 Bisu::trim() {
@@ -189,31 +212,26 @@ Bisu::trim() {
     local chars="${2:-}"
     local raw_ci="${3:-false}"
     local endpoints="${4:-3}"
-    local critical_point len use_awk ci
+    local len ci
 
     # Validate and normalize parameters
     [[ "$raw_ci" =~ ^(true|false)$ ]] || raw_ci="false"
-    ci=$([[ "$raw_ci" == "true" ]] && echo 1 || echo 0)
+    [[ "$raw_ci" == "true" ]] && ci=1 || ci=0
     [[ "$endpoints" =~ ^[123]$ ]] || endpoints=3
 
     # Read from stdin if no arguments
-    [[ $# -eq 0 ]] && str=$(cat)
+    [[ $# -eq 0 ]] && str=$(</dev/stdin)
 
-    # Threshold for adaptive path
-    critical_point="${BISU_TRIM_CRITICAL_POINT:-4096}"
-    [[ "$critical_point" =~ ^[1-9][0-9]*$ ]] || critical_point=4096
-
-    # Choose fast Bash path vs awk path
-    len=${#str}
-    use_awk=$((len >= critical_point ? 1 : 0))
+    local is_big_spec="false"
+    Bisu::is_big_spec "str" "string" && is_big_spec="true"
 
     # ---- whitespace default fast-path ----
     if [[ "$chars" =~ ^[[:space:]]*$ ]]; then
-        if ((use_awk == 0)); then
+        if [[ "$is_big_spec" == "false" ]]; then
             # Pure Bash trimming for small strings (UTF-8 safe)
             ((endpoints == 1 || endpoints == 3)) && str="${str#"${str%%[![:space:]]*}"}"
             ((endpoints == 2 || endpoints == 3)) && str="${str%"${str##*[![:space:]]}"}"
-            echo "$str"
+            printf '%s\n' "$str"
             return 0
         else
             # Large input: robust awk path
@@ -224,20 +242,28 @@ Bisu::trim() {
             else
                 str=$(awk -v chars='[[:space:]]' -v IGNORECASE="$ci" '{ gsub("^" chars "+",""); gsub(chars "+$",""); print }' <<<"$str" 2>/dev/null)
             fi
-            echo "$str"
+            printf '%s\n' "$str"
             return 0
         fi
     fi
 
     # ---- custom characters branch ----
-    if ((use_awk == 1)); then
+    if [[ "$is_big_spec" == "true" ]]; then
         # Large input: awk path, robust UTF-8
+        local awk_chars_class=$chars
+        awk_chars_class=${awk_chars_class//\\/\\\\}
+        awk_chars_class=${awk_chars_class//]/\\]}
+        awk_chars_class=${awk_chars_class//^/\\^}
+        awk_chars_class=${awk_chars_class//-/\\-}
+        awk_chars_class=${awk_chars_class//[/\\[}
+        awk_chars_class="[$awk_chars_class]"
+
         case $endpoints in
-        1) str=$(awk -v chars="[$chars]" -v IGNORECASE="$ci" '{ gsub("^" chars "+",""); print }' <<<"$str" 2>/dev/null) ;;
-        2) str=$(awk -v chars="[$chars]" -v IGNORECASE="$ci" '{ gsub(chars "+$",""); print }' <<<"$str" 2>/dev/null) ;;
-        3) str=$(awk -v chars="[$chars]" -v IGNORECASE="$ci" '{ gsub("^" chars "+",""); gsub(chars "+$",""); print }' <<<"$str" 2>/dev/null) ;;
+        1) str=$(awk -v chars="$awk_chars_class" -v IGNORECASE="$ci" '{ gsub("^" chars "+",""); print }' <<<"$str" 2>/dev/null) ;;
+        2) str=$(awk -v chars="$awk_chars_class" -v IGNORECASE="$ci" '{ gsub(chars "+$",""); print }' <<<"$str" 2>/dev/null) ;;
+        3) str=$(awk -v chars="$awk_chars_class" -v IGNORECASE="$ci" '{ gsub("^" chars "+",""); gsub(chars "+$",""); print }' <<<"$str" 2>/dev/null) ;;
         esac
-        echo "$str"
+        printf '%s\n' "$str"
         return 0
     fi
 
@@ -246,7 +272,11 @@ Bisu::trim() {
     local ch chkey
     while IFS= read -r -n1 ch; do
         [ -z "$ch" ] && continue
-        chkey=$([[ "$ci" -eq 1 ]] && echo "${ch,,}" || echo "$ch")
+        if ((ci)); then
+            chkey=${ch,,}
+        else
+            chkey=$ch
+        fi
         trim_map["$chkey"]=1
     done <<<"$chars"
 
@@ -254,7 +284,11 @@ Bisu::trim() {
     if ((endpoints == 1 || endpoints == 3)); then
         while [ -n "$str" ]; do
             ch="${str:0:1}"
-            chkey=$([[ "$ci" -eq 1 ]] && echo "${ch,,}" || echo "$ch")
+            if ((ci)); then
+                chkey=${ch,,}
+            else
+                chkey=$ch
+            fi
             [[ ${trim_map[$chkey]+_} ]] || break
             str=${str#?}
         done
@@ -264,13 +298,17 @@ Bisu::trim() {
     if ((endpoints == 2 || endpoints == 3)); then
         while [ -n "$str" ]; do
             ch="${str: -1}"
-            chkey=$([[ "$ci" -eq 1 ]] && echo "${ch,,}" || echo "$ch")
+            if ((ci)); then
+                chkey=${ch,,}
+            else
+                chkey=$ch
+            fi
             [[ ${trim_map[$chkey]+_} ]] || break
             str=${str%?}
         done
     fi
 
-    echo "$str"
+    printf '%s\n' "$str"
     return 0
 }
 
@@ -321,107 +359,6 @@ Bisu::set() {
     Bisu::is_valid_var_name "$name" || return 1
     printf -v "$name" '%s' "$@" 2>/dev/null || return 1
     return 0
-}
-
-# get timestamp_sec faster and more robust
-Bisu::time_sec() {
-    local ts sec
-
-    # Prefer Bash 5+ built-ins for performance and zero external calls
-    if [ -n $EPOCHSECONDS ]; then
-        printf '%d\n' "$EPOCHSECONDS"
-        return 0
-    fi
-
-    # GNU date fallback
-    ts=$(date +%s 2>/dev/null || true)
-    # Validate timestamp length (10 digits for seconds)
-    if [[ $ts =~ ^[0-9]{10}$ ]]; then
-        printf '%s\n' "$ts"
-        return 0
-    fi
-
-    printf ''
-    return 1
-}
-
-# get timestamp_ms faster and more robust
-Bisu::time_ms() {
-    local ts sec ns ms
-
-    # Prefer Bash 5+ built-ins for best performance and zero external calls.
-    if [ -n $EPOCHSECONDS ]; then
-        sec=$EPOCHSECONDS
-        # Extract fractional nanoseconds padded to 9 digits, else zero
-        if [[ -n $EPOCHREALTIME && $EPOCHREALTIME =~ ^[0-9]+\.(.*)$ ]]; then
-            ns=$(printf '%-9s' "${BASH_REMATCH[1]}" | tr ' ' 0)
-        else
-            ns="000000000"
-        fi
-        # Convert nanoseconds to milliseconds by truncating last 6 digits
-        ms=$((10#${sec} * 1000 + 10#${ns:0:3}))
-        printf '%d\n' "$ms"
-        return 0
-    fi
-
-    # GNU date fallback (Ubuntu, Termux)
-    ts=$(date +%s%N 2>/dev/null || true)
-    # Validate Bisu::output length for seconds+nanoseconds (>=19 digits)
-    if [[ $ts =~ ^[0-9]{19,}$ ]]; then
-        sec=${ts:0:10}
-        ns=${ts:10:9}
-        ms=$((10#$sec * 1000 + 10#${ns:0:3}))
-        printf '%d\n' "$ms"
-        return 0
-    fi
-
-    # POSIX date fallback: seconds only, pad milliseconds zero
-    ts=$(date +%s 2>/dev/null || true)
-    if [[ $ts =~ ^[0-9]{10}$ ]]; then
-        ms=$((10#$ts * 1000))
-        printf '%d\n' "$ms"
-        return 0
-    fi
-
-    printf ''
-    return 1
-}
-
-# get timestamp_ns faster and more robust
-Bisu::time_ns() {
-    local ts sec ns
-
-    # Use Bash 5+ built-ins if available (preferred, no external call)
-    if [ -n $EPOCHSECONDS ]; then
-        sec=$EPOCHSECONDS
-        # Use nanoseconds if fractional part exists, else zero-pad
-        if [[ -n $EPOCHREALTIME && $EPOCHREALTIME =~ ^[0-9]+\.(.*)$ ]]; then
-            ns=$(printf '%-9s' "${BASH_REMATCH[1]}" | tr ' ' 0) # pad right with zeros to 9 digits
-        else
-            ns="000000000"
-        fi
-        ts="${sec}${ns}"
-        printf '%s\n' "$ts"
-        return 0
-    fi
-
-    # GNU date fallback: expects nanoseconds appended to seconds (length >= 19)
-    ts=$(date +%s%N 2>/dev/null || true)
-    # Validate: must be all digits and at least 19 chars (10 for seconds + 9 nanoseconds)
-    if [[ $ts =~ ^[0-9]{19,}$ ]]; then
-        printf '%s\n' "$ts"
-        return 0
-    fi
-
-    # POSIX date fallback: seconds only
-    ts=$(date +%s 2>/dev/null || true)
-    if [[ $ts =~ ^[0-9]{10}$ ]]; then
-        printf '%s000000000\n' "$ts" # append zeros for nanoseconds to unify length
-        return 0
-    fi
-
-    printf ''
-    return 1
 }
 
 # BISU file path
@@ -692,7 +629,7 @@ Bisu::output() {
     if [[ "$log_only" == "true" ]]; then
         eval "$command" 2>/dev/null |
             { fold -s -w "${BISU_LINE_BREAK_LENGTH:-160}" 2>/dev/null; } |
-            tee -a -- "$(Bisu::current_log_file)" &>/dev/null || return 1
+            tee -a -- "$(Bisu::current_log_file)" >/dev/null 2>&1 || return 1
     else
         eval "$command" 2>/dev/null |
             { fold -s -w "${BISU_LINE_BREAK_LENGTH:-160}" 2>/dev/null; } |
@@ -708,7 +645,7 @@ Bisu::command_exists() {
     local strict_mode=$(Bisu::trim "${2:-false}")
     Bisu::in_array "$strict_mode" "true" "false" || strict_mode="false"
     [ -n "$command" ] || return 1
-    eval "command -v \"$command\"" &>/dev/null &
+    eval "command -v \"$command\"" >/dev/null 2>&1 &
     local pid=$!
     wait "$pid"
     local status=$?
@@ -764,7 +701,7 @@ Bisu::command_exists_async() {
 Bisu::is_func() {
     local command=$(Bisu::trim "$1")
     [ -n "$command" ] || return 1
-    declare -F "$command" &>/dev/null || return 1
+    declare -F "$command" >/dev/null 2>&1 || return 1
 
     return 0
 }
@@ -786,7 +723,7 @@ Bisu::process_is_running() {
     pid="${pid#"${pid%%[![:space:]]*}"}" # Bisu::ltrim
     pid="${pid%"${pid##*[![:space:]]}"}" # Bisu::rtrim
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] || exit_code=0
-    kill -0 "$pid" &>/dev/null || return 1
+    kill -0 "$pid" >/dev/null 2>&1 || return 1
     return 0
 }
 
@@ -865,8 +802,8 @@ Bisu::quit() {
 # Dump
 Bisu::dump() {
     echo "$@" >&1
-    kill -TERM $BISU_CU_PID &>/dev/null &
-    disown %+ &>/dev/null
+    kill -TERM $BISU_CU_PID >/dev/null 2>&1 &
+    disown %+ >/dev/null 2>&1
     exit 0
 }
 
@@ -875,8 +812,8 @@ Bisu::dump() {
 Bisu::current_command() {
     if [ -z "$BISU_CU_COMMAND" ]; then
         printf '%s\n' "Invalid current command"
-        kill -TERM $BISU_CU_PID &>/dev/null &
-        disown %+ &>/dev/null
+        kill -TERM $BISU_CU_PID >/dev/null 2>&1 &
+        disown %+ >/dev/null 2>&1
         exit 1
     fi
     printf '%s' "$BISU_CU_COMMAND"
@@ -895,8 +832,8 @@ Bisu::current_args() {
 Bisu::current_file_path() {
     if [ -z $BISU_CU_FILE_PATH ] || ! Bisu::is_file "$BISU_CU_FILE_PATH"; then
         printf '%s\n' "Invalid current file path: $BISU_CU_FILE_PATH"
-        kill -TERM $BISU_CU_PID &>/dev/null &
-        disown %+ &>/dev/null
+        kill -TERM $BISU_CU_PID >/dev/null 2>&1 &
+        disown %+ >/dev/null 2>&1
         exit 1
     fi
     printf '%s' "$BISU_CU_FILE_PATH"
@@ -907,8 +844,8 @@ Bisu::current_file_path() {
 Bisu::current_filename() {
     if [ -z $BISU_CU_FILE_NAME ]; then
         printf '%s\n' "Invalid current file name"
-        kill -TERM $BISU_CU_PID &>/dev/null &
-        disown %+ &>/dev/null
+        kill -TERM $BISU_CU_PID >/dev/null 2>&1 &
+        disown %+ >/dev/null 2>&1
         exit 1
     fi
     printf '%s' "$BISU_CU_FILE_NAME"
@@ -919,8 +856,8 @@ Bisu::current_filename() {
 Bisu::user_conf_dir() {
     if [ -z $BISU_USER_CONF_DIR ]; then
         printf '%s\n' "Invalid user conf dir"
-        kill -TERM $BISU_CU_PID &>/dev/null &
-        disown %+ &>/dev/null
+        kill -TERM $BISU_CU_PID >/dev/null 2>&1 &
+        disown %+ >/dev/null 2>&1
         exit 1
     fi
     printf '%s' "$BISU_USER_CONF_DIR"
@@ -984,18 +921,18 @@ Bisu::current_log_file() {
     log_file="$log_file_dir/$day_str.log"
 
     Bisu::is_dir "$log_file_dir" || {
-        command mkdir -p -- "$log_file_dir" &>/dev/null || {
+        command mkdir -p -- "$log_file_dir" >/dev/null 2>&1 || {
             printf '%s' "/dev/null"
             return
         }
-        command chmod -R 755 -- "$log_file_dir" &>/dev/null || {
+        command chmod -R 755 -- "$log_file_dir" >/dev/null 2>&1 || {
             printf '%s' "/dev/null"
             return
         }
     }
 
     Bisu::is_file "$log_file" || {
-        touch "$log_file" &>/dev/null || {
+        touch "$log_file" >/dev/null 2>&1 || {
             printf '%s' "/dev/null"
             return
         }
@@ -1014,8 +951,8 @@ Bisu::current_log_file() {
 Bisu::tmpdir() {
     if [ -z $TMPDIR ]; then
         printf '%s\n' "Invalid tmpdir"
-        kill -TERM $BISU_CU_PID &>/dev/null &
-        disown %+ &>/dev/null
+        kill -TERM $BISU_CU_PID >/dev/null 2>&1 &
+        disown %+ >/dev/null 2>&1
         exit 1
     fi
     printf '%s' "$TMPDIR"
@@ -1222,7 +1159,7 @@ Bisu::current_lock_file() {
         fi
 
         BISU_LOCK_FILE_DIR="$lock_file_dir"
-        BISU_LOCK_ID=$(Bisu::md5_sign "$(Bisu::current_command)")
+        BISU_LOCK_ID=$(Bisu::hash_content_md5 "$(Bisu::current_command)")
         BISU_LOCK_FILE="$BISU_LOCK_FILE_DIR/$(Bisu::current_filename)_$BISU_LOCK_ID.lock" || {
             Bisu::error_exit "Failed to set 🔒 lock_file: ${BISU_LOCK_FILE}"
         }
@@ -1266,13 +1203,13 @@ Bisu::target_path() {
 # Method: Bisu::strtolower
 # Description: According to its naming
 Bisu::strtolower() {
-    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+    printf '%s' "${*,,}"
 }
 
 # Method: Bisu::strtoupper
 # Description: According to its naming
 Bisu::strtoupper() {
-    printf '%s' "$1" | tr '[:lower:]' '[:upper:]'
+    printf '%s' "${*^^}"
 }
 
 # Method: Bisu::substr
@@ -1305,21 +1242,21 @@ Bisu::substr() {
     return 0
 }
 
+# Method: Bisu::normalize_string v1
 # Bisu::normalize_string - collapse whitespace, Bisu::trim leading/trailing spaces
-# Usage: Bisu::normalize_string "  foo   bar   " [big_spec]
-# If no args, reads stdin. big_spec: true=use awk algo, false=use pure bash (default).
+# Usage: Bisu::normalize_string "  foo   bar   "
 Bisu::normalize_string() {
-    local input big_spec
+    local input
     if [ $# -eq 0 ]; then
         input="$(cat)"
     else
         input="$*"
     fi
 
-    big_spec=$(Bisu::trim "${2:-false}")
-    Bisu::in_array "$big_spec" "true" "false" || big_spec="false"
+    local is_big_spec="false"
+    Bisu::is_big_spec "input" "string" && is_big_spec="true"
 
-    if [[ $big_spec == "true" ]]; then
+    if [[ "$is_big_spec" == "true" ]]; then
         # Original awk algorithm as spec reference
         awk '{
             sub(/[ \t]+$/, "")
@@ -1370,20 +1307,19 @@ Bisu::normalize_bool() {
 # Bisu::string_join
 # Description:
 #   Join array elements into a single string with a separator.
-#   Preferred signature: Bisu::string_join "array_name" "receiver_var" "sep" [big_spec]
-#   Backward-compatible signature: Bisu::string_join "array_name" "sep" [big_spec]
+#   Preferred signature: Bisu::string_join "array_name" "receiver_var" "sep"
+#   Backward-compatible signature: Bisu::string_join "array_name" "sep"
 # Params:
 #   $1 - source array variable name (required)
 #   $2 - either receiver variable name (preferred) OR separator (legacy)
-#   $3 - separator (preferred) OR big_spec (legacy)
-#   $4 - big_spec (preferred; true/false). Default false.
+#   $3 - separator (preferred, legacy)
 # Notes:
 #   - If receiver_var is provided and valid, the joined string is assigned to it.
 #   - If no receiver_var, result is printed to stdout (legacy behavior).
 #   - Respects Bisu helper functions: Bisu::trim, Bisu::is_valid_var_name,
 #     Bisu::array_is_available, Bisu::in_array, Bisu::set
 Bisu::string_join() {
-    local src_name raw2_orig raw2_trim sep big_spec receiver joined
+    local src_name raw2_orig raw2_trim sep receiver joined
 
     src_name="$(Bisu::trim "$1")"
     raw2_orig="$2"                 # preserve original (untrimmed) second arg (used as sep in legacy mode)
@@ -1394,16 +1330,11 @@ Bisu::string_join() {
         # Preferred mode: $2 (trimmed) is receiver var name
         receiver="$raw2_trim"
         sep="${3-}" # use raw $3 as separator (do NOT trim)
-        big_spec="$(Bisu::trim "${4:-false}")"
     else
         # Legacy mode: $2 is separator — use original untrimmed value
         receiver=""
         sep="${raw2_orig-}"
-        big_spec="$(Bisu::trim "${3:-false}")"
     fi
-
-    # Normalize big_spec
-    Bisu::in_array "$big_spec" "true" "false" || big_spec="false"
 
     # Validate source array availability
     declare -n arr_ref="$src_name" 2>/dev/null
@@ -1421,8 +1352,11 @@ Bisu::string_join() {
         return 1
     }
 
+    local is_big_spec="false"
+    Bisu::is_big_spec "$src_name" "array" && is_big_spec="true"
+
     # Build joined string using chosen algorithm
-    if [[ "$big_spec" == "true" ]]; then
+    if [[ "$is_big_spec" == "true" ]]; then
         # Use awk for potentially very large data sets.
         # Pass sep verbatim to awk (-v sep="...") so spaces/comma+space are preserved.
         joined="$(printf '%s\n' "${arr_ref[@]}" | awk -v ORS="" -v sep="$sep" '
@@ -1542,169 +1476,188 @@ Bisu::normalize_number() {
     return 0
 }
 
-# Method: Bisu::md5_sign
-# Description: Compute SHA1 hash of a string, robust and consistent with Bisu::md5_sign
-Bisu::md5_sign() {
-    printf '%s' $(Bisu::trim "$1") | md5sum 2>/dev/null | awk '{print $1}' || {
+# Method: Bisu::hash v1
+# Description: Hash file or content
+Bisu::hash() {
+    local algo command input mode hash
+    input="$1"
+
+    algo=$(Bisu::trim "$2")
+    Bisu::in_array "$algo" "md5" "sha1" "sha224" "sha256" "sha384" "sha512" || {
         printf ''
         return 1
     }
+    command="${algo}sum"
+    Bisu::command_exists "$command" "true"
+
+    mode="${3:-auto}"
+    case "$mode" in
+    file)
+        Bisu::test_path_attrs "$input" "fr" || {
+            printf ''
+            return 1
+        }
+        hash=$("$command" -- "$input" 2>/dev/null) || {
+            printf ''
+            return 1
+        }
+        ;;
+    content)
+        hash=$(printf '%s' "$input" | "$command" 2>/dev/null) || {
+            printf ''
+            return 1
+        }
+        ;;
+    *)
+        if Bisu::test_path_attrs "$input" "fr"; then
+            hash=$("$command" -- "$input" 2>/dev/null) || {
+                printf ''
+                return 1
+            }
+        else
+            hash=$(printf '%s' "$input" | "$command" 2>/dev/null) || {
+                printf ''
+                return 1
+            }
+        fi
+        ;;
+    esac
+
+    hash=${hash%% *}
+    printf '%s\n' "$hash"
     return 0
 }
 
-# Method: Bisu::sha1_sign
-# Description: Compute SHA1 hash of a string, robust and consistent with Bisu::sha1_sign
-Bisu::sha1_sign() {
-    Bisu::command_exists "sha1sum" "true"
-    printf '%s' "$(Bisu::trim "$1")" | sha1sum 2>/dev/null | awk '{print $1}' || {
-        printf ''
-        return 1
-    }
-    return 0
+# Method: Bisu::hash_content_md5
+# Description: Compute SHA1 hash of a string, robust and consistent with Bisu::hash_content_md5
+Bisu::hash_content_md5() {
+    local algo="md5"
+    if [ $# -eq 0 ]; then
+        Bisu::hash "$(cat)" "$algo" "content"
+    else
+        Bisu::hash "$1" "$algo" "content"
+    fi
 }
 
-# Method: Bisu::sha224_sign
-# Description: Compute SHA224 hash of a string, robust and consistent with Bisu::sha224_sign
-Bisu::sha224_sign() {
-    Bisu::command_exists "sha224sum" "true"
-    printf '%s' "$(Bisu::trim "$1")" | sha224sum 2>/dev/null | awk '{print $1}' || {
-        printf ''
-        return 1
-    }
-    return 0
+# Method: Bisu::hash_content_sha1
+# Description: Compute SHA1 hash of a string, robust and consistent with Bisu::hash_content_sha1
+Bisu::hash_content_sha1() {
+    local algo="sha1"
+    if [ $# -eq 0 ]; then
+        Bisu::hash "$(cat)" "$algo" "content"
+    else
+        Bisu::hash "$1" "$algo" "content"
+    fi
 }
 
-# Method: Bisu::sha256_sign
-# Description: Compute SHA256 hash of a string, robust and consistent with Bisu::sha256_sign
-Bisu::sha256_sign() {
-    Bisu::command_exists "sha256sum" "true"
-    printf '%s' "$(Bisu::trim "$1")" | sha256sum 2>/dev/null | awk '{print $1}' || {
-        printf ''
-        return 1
-    }
-    return 0
+# Method: Bisu::hash_content_sha224
+# Description: Compute SHA224 hash of a string, robust and consistent with Bisu::hash_content_sha224
+Bisu::hash_content_sha224() {
+    local algo="sha224"
+    if [ $# -eq 0 ]; then
+        Bisu::hash "$(cat)" "$algo" "content"
+    else
+        Bisu::hash "$1" "$algo" "content"
+    fi
 }
 
-# Method: Bisu::sha384_sign
-# Description: Compute SHA384 hash of a string, robust and consistent with Bisu::sha384_sign
-Bisu::sha384_sign() {
-    Bisu::command_exists "sha384sum" "true"
-    printf '%s' "$(Bisu::trim "$1")" | sha384sum 2>/dev/null | awk '{print $1}' || {
-        printf ''
-        return 1
-    }
-    return 0
+# Method: Bisu::hash_content_sha256
+# Description: Compute SHA256 hash of a string, robust and consistent with Bisu::hash_content_sha256
+Bisu::hash_content_sha256() {
+    local algo="sha256"
+    if [ $# -eq 0 ]; then
+        Bisu::hash "$(cat)" "$algo" "content"
+    else
+        Bisu::hash "$1" "$algo" "content"
+    fi
 }
 
-# Method: Bisu::sha512_sign
-# Description: Compute SHA512 hash of a string, robust and consistent with Bisu::sha512_sign
-Bisu::sha512_sign() {
-    Bisu::command_exists "sha512sum" "true"
-    printf '%s' "$(Bisu::trim "$1")" | sha512sum 2>/dev/null | awk '{print $1}' || {
-        printf ''
-        return 1
-    }
-    return 0
+# Method: Bisu::hash_content_sha384
+# Description: Compute SHA384 hash of a string, robust and consistent with Bisu::hash_content_sha384
+Bisu::hash_content_sha384() {
+    local algo="sha384"
+    if [ $# -eq 0 ]; then
+        Bisu::hash "$(cat)" "$algo" "content"
+    else
+        Bisu::hash "$1" "$algo" "content"
+    fi
 }
 
-# Method: Bisu::md5_file
+# Method: Bisu::hash_content_sha512
+# Description: Compute SHA512 hash of a string, robust and consistent with Bisu::hash_content_sha512
+Bisu::hash_content_sha512() {
+    local algo="sha512"
+    if [ $# -eq 0 ]; then
+        Bisu::hash "$(cat)" "$algo" "content"
+    else
+        Bisu::hash "$1" "$algo" "content"
+    fi
+}
+
+# Method: Bisu::hash_file_md5
 # Description: Sign a md5 hash for a file
-Bisu::md5_file() {
-    local file=$(Bisu::trim "$1")
-    Bisu::is_file "$file" && [ -r "$file" ] || {
-        printf ''
-        return 1
-    }
-    md5sum "$file" 2>/dev/null | awk '{print $1}' || {
-        printf ''
-        return 1
-    }
-    return 0
+Bisu::hash_file_md5() {
+    local algo="md5"
+    if [ $# -eq 0 ]; then
+        Bisu::hash "$(cat)" "$algo" "file"
+    else
+        Bisu::hash "$1" "$algo" "file"
+    fi
 }
 
-# Method: Bisu::sha1_file
+# Method: Bisu::hash_file_sha1
 # Description: Generate SHA-1 hash for a file
-Bisu::sha1_file() {
-    Bisu::command_exists "sha1sum" "true"
-    local file
-    file=$(Bisu::trim "$1")
-    Bisu::is_file "$file" && [ -r "$file" ] || {
-        printf ''
-        return 1
-    }
-    sha1sum "$file" 2>/dev/null | awk '{print $1}' || {
-        printf ''
-        return 1
-    }
-    return 0
+Bisu::hash_file_sha1() {
+    local algo="sha1"
+    if [ $# -eq 0 ]; then
+        Bisu::hash "$(cat)" "$algo" "file"
+    else
+        Bisu::hash "$1" "$algo" "file"
+    fi
 }
 
-# Method: Bisu::sha224_file
+# Method: Bisu::hash_file_sha224
 # Description: Generate SHA-224 hash for a file
-Bisu::sha224_file() {
-    Bisu::command_exists "sha224sum" "true"
-    local file
-    file=$(Bisu::trim "$1")
-    Bisu::is_file "$file" && [ -r "$file" ] || {
-        printf ''
-        return 1
-    }
-    sha224sum "$file" 2>/dev/null | awk '{print $1}' || {
-        printf ''
-        return 1
-    }
-    return 0
+Bisu::hash_file_sha224() {
+    local algo="sha224"
+    if [ $# -eq 0 ]; then
+        Bisu::hash "$(cat)" "$algo" "file"
+    else
+        Bisu::hash "$1" "$algo" "file"
+    fi
 }
 
-# Method: Bisu::sha256_file
+# Method: Bisu::hash_file_sha256
 # Description: Generate SHA-256 hash for a file
-Bisu::sha256_file() {
-    Bisu::command_exists "sha256sum" "true"
-    local file
-    file=$(Bisu::trim "$1")
-    Bisu::is_file "$file" && [ -r "$file" ] || {
-        printf ''
-        return 1
-    }
-    sha256sum "$file" 2>/dev/null | awk '{print $1}' || {
-        printf ''
-        return 1
-    }
-    return 0
+Bisu::hash_file_sha256() {
+    local algo="sha256"
+    if [ $# -eq 0 ]; then
+        Bisu::hash "$(cat)" "$algo" "file"
+    else
+        Bisu::hash "$1" "$algo" "file"
+    fi
 }
 
-# Method: Bisu::sha384_file
+# Method: Bisu::hash_file_sha384
 # Description: Generate SHA-384 hash for a file
-Bisu::sha384_file() {
-    Bisu::command_exists "sha384sum" "true"
-    local file
-    file=$(Bisu::trim "$1")
-    Bisu::is_file "$file" && [ -r "$file" ] || {
-        printf ''
-        return 1
-    }
-    sha384sum "$file" 2>/dev/null | awk '{print $1}' || {
-        printf ''
-        return 1
-    }
-    return 0
+Bisu::hash_file_sha384() {
+    local algo="sha384"
+    if [ $# -eq 0 ]; then
+        Bisu::hash "$(cat)" "$algo" "file"
+    else
+        Bisu::hash "$1" "$algo" "file"
+    fi
 }
 
-# Method: Bisu::sha512_file
+# Method: Bisu::hash_file_sha512
 # Description: Generate SHA-512 hash for a file
-Bisu::sha512_file() {
-    Bisu::command_exists "sha512sum" "true"
-    local file
-    file=$(Bisu::trim "$1")
-    Bisu::is_file "$file" && [ -r "$file" ] || {
-        printf ''
-        return 1
-    }
-    sha512sum "$file" 2>/dev/null | awk '{print $1}' || {
-        printf ''
-        return 1
-    }
-    return 0
+Bisu::hash_file_sha512() {
+    local algo="sha512"
+    if [ $# -eq 0 ]; then
+        Bisu::hash "$(cat)" "$algo" "file"
+    else
+        Bisu::hash "$1" "$algo" "file"
+    fi
 }
 
 # PHP-like function as its naming
@@ -1935,7 +1888,7 @@ Bisu::cspaces_count() {
     return 0
 }
 
-# Bisu::str_replace
+# Method: Bisu::str_replace v1
 # Replace all occurrences of a string with another string.
 # Usage:
 #   Bisu::str_replace <string> <search> <replace>
@@ -1973,7 +1926,7 @@ Bisu::str_replace() {
     return 0
 }
 
-# Bisu::str_ireplace
+# Bisu::str_ireplace v1
 # Replace all occurrences of a string with another string, case-insensitively.
 # Usage:
 #   Bisu::str_ireplace <string> <search> <replace>
@@ -2070,11 +2023,9 @@ Bisu::string_to_array() {
 Bisu::compare_files() {
     local file1=$(Bisu::trim "$1")
     local file2=$(Bisu::trim "$2")
-
     Bisu::is_file "$file1" || return 1
     Bisu::is_file "$file2" || return 1
     Bisu::exec_command "cmp -s \"$file1\" \"$file2\"" || return 1
-
     return 0
 }
 
@@ -2415,7 +2366,7 @@ Bisu::normalize_path() {
         if [ "$normalized" = "/" ]; then
             :
         elif [ -d "$normalized" ]; then
-            real_dir="$(cd -P -- "$normalized" &>/dev/null && pwd -P)" || real_dir="$normalized"
+            real_dir="$(cd -P -- "$normalized" >/dev/null 2>&1 && pwd -P)" || real_dir="$normalized"
             normalized="$real_dir"
         else
             parent_dir=${normalized%/*}
@@ -2424,7 +2375,7 @@ Bisu::normalize_path() {
             [ "$parent_dir" = "$normalized" ] && parent_dir='.'
 
             if [ -d "$parent_dir" ]; then
-                real_dir="$(cd -P -- "$parent_dir" &>/dev/null && pwd -P)" || real_dir="$parent_dir"
+                real_dir="$(cd -P -- "$parent_dir" >/dev/null 2>&1 && pwd -P)" || real_dir="$parent_dir"
                 if [ "$real_dir" = "/" ]; then
                     normalized="/$leaf_dir"
                 else
@@ -2771,14 +2722,10 @@ Bisu::is_unsigned_float() {
 }
 
 # Increase a number to the next integer (ceiling)
-# Usage: Bisu::ceil "<number>" [big_spec]
-#   big_spec: "true" -> use awk backup mode; "false" -> use fast Bash internal mode (default)
+# Usage: Bisu::ceil "<number>"
 # Returns: prints the ceil and returns 0 on success; prints '' and returns 1 on error.
 Bisu::ceil() {
     local input result
-    local big_spec
-    big_spec=$(Bisu::trim "${2:-false}")
-    Bisu::in_array "$big_spec" "true" "false" || big_spec="false"
 
     input=$(Bisu::trim "$1")
     [ -n $input ] || {
@@ -2805,8 +2752,11 @@ Bisu::ceil() {
         return 1
     }
 
+    local is_big_spec="false"
+    Bisu::is_big_spec "input" "string" && is_big_spec="true"
+
     # If complex numeric forms present or backup requested -> use awk backup
-    if [[ $big_spec == "true" || $s =~ [pP] || $s =~ [eE] || $s =~ ^0[xX] || $s =~ ^0[bB] || $s =~ ^0[oO] ]]; then
+    if [[ "$is_big_spec" == "true" || $s =~ [pP] || $s =~ [eE] || $s =~ ^0[xX] || $s =~ ^0[bB] || $s =~ ^0[oO] ]]; then
         result=$(printf '%s\n' "$input" | awk '{
             v = $0 + 0
             if (v != v) { exit 1 }
@@ -2875,14 +2825,10 @@ Bisu::ceil() {
 }
 
 # Decrease a number to the previous integer (floor)
-# Usage: Bisu::floor "<number>" [big_spec]
-#   big_spec: "true" -> use awk backup mode; "false" -> use fast Bash internal mode (default)
+# Usage: Bisu::floor "<number>"
 # Returns: prints the floor and returns 0 on success; prints '' and returns 1 on error.
 Bisu::floor() {
     local input result
-    local big_spec
-    big_spec=$(Bisu::trim "${2:-false}")
-    Bisu::in_array "$big_spec" "true" "false" || big_spec="false"
 
     input=$(Bisu::trim "$1")
     [ -n $input ] || {
@@ -2915,8 +2861,11 @@ Bisu::floor() {
         return 1
     }
 
+    local is_big_spec="false"
+    Bisu::is_big_spec "input" "string" && is_big_spec="true"
+
     # If complex numeric forms present or backup requested -> use awk backup
-    if [[ $big_spec == "true" || $s =~ [pP] || $s =~ [eE] || $s =~ ^0[xX] || $s =~ ^0[bB] || $s =~ ^0[oO] ]]; then
+    if [[ "$is_big_spec" == "true" || $s =~ [pP] || $s =~ [eE] || $s =~ ^0[xX] || $s =~ ^0[bB] || $s =~ ^0[oO] ]]; then
         result=$(printf '%s\n' "$input" | awk '{
             v = $0 + 0
             if (v != v) { exit 1 }                           # not a number for awk
@@ -3290,12 +3239,12 @@ Bisu::mkdir() {
 
     [ -d "$dir" ] || {
         if [[ $is_recursive == "true" ]]; then
-            command mkdir -p -- "$dir" &>/dev/null || {
+            command mkdir -p -- "$dir" >/dev/null 2>&1 || {
                 Bisu::error_log "Failed to create directory: '${dir}'."
                 return 1
             }
         else
-            command mkdir -- "$dir" &>/dev/null || {
+            command mkdir -- "$dir" >/dev/null 2>&1 || {
                 Bisu::error_log "Failed to create directory: '${dir}'."
                 return 1
             }
@@ -3306,7 +3255,7 @@ Bisu::mkdir() {
 
     local original_mode=$(Bisu::get_path_mode "$dir")
     [[ "$original_mode" == "$mode" ]] || {
-        command chmod $mode -- "$dir" &>/dev/null || {
+        command chmod $mode -- "$dir" >/dev/null 2>&1 || {
             Bisu::error_log "Failed to change permissions for '${dir}'."
             return 1
         }
@@ -3405,7 +3354,7 @@ Bisu::cp() {
     [[ -e "$dest_path" || -L "$dest_path" ]] && [[ "$source_path" -ef "$dest_path" ]] && return 0
 
     if [[ "$is_recursive" == "true" && ! -d "$target_dir" ]]; then
-        command mkdir -p -- "$target_dir" &>/dev/null || {
+        command mkdir -p -- "$target_dir" >/dev/null 2>&1 || {
             Bisu::error_log "Failed to create target directory '${target_dir}'."
             return 1
         }
@@ -3421,7 +3370,7 @@ Bisu::cp() {
 
     [[ "$force_override" == "true" ]] && cmd+=(-f) || cmd+=(-n)
 
-    command "${cmd[@]}" -- "$source_path" "$target_path" &>/dev/null || {
+    command "${cmd[@]}" -- "$source_path" "$target_path" >/dev/null 2>&1 || {
         Bisu::error_log "Failed to ${op} '${source_path}' to '${target_path}'."
         return 1
     }
@@ -3567,7 +3516,8 @@ Bisu::sign_array() {
     }
 
     # Compute MD5 hash from canonical array contents
-    array_md5=$(printf '%s\n' "${trimmed_contents[@]}" 2>/dev/null | md5sum 2>/dev/null | awk '{print $1}' 2>/dev/null)
+    array_md5=$(printf '%s\0' "${trimmed_contents[@]}" | md5sum 2>/dev/null) || return 1
+    array_md5=${array_md5%% *}
 
     # If MD5 computation failed, return empty
     [ -z "$array_md5" ] && {
@@ -3583,9 +3533,6 @@ Bisu::sign_array() {
 # Function to count an array's element number
 Bisu::array_count() {
     local array_name=$(Bisu::trim "$1")
-    local big_spec=$(Bisu::trim "${2:-false}")
-    Bisu::in_array "$big_spec" "true" "false" || big_spec="false"
-
     Bisu::is_array "$array_name" || {
         printf '%s' "0"
         return 1
@@ -3596,8 +3543,11 @@ Bisu::array_count() {
         return 1
     }
 
+    local is_big_spec="false"
+    Bisu::is_big_spec "$array_name" "array" && is_big_spec="true"
+
     local array_count=0
-    if [[ "$big_spec" == "true" ]]; then
+    if [[ "$is_big_spec" == "true" ]]; then
         array_count=$(awk -v n="${#ref[@]}" 'BEGIN { print n }' 2>/dev/null)
     else
         declare -n arr_ref="$array_name"
@@ -3658,7 +3608,7 @@ Bisu::array_dump() {
         # Attempt robust element extraction
         if ! eval "mapfile -t temp_array < <(printf '%s\0' \"\${${array_name}[@]}\" 2>/dev/null | xargs -0 -n1 printf '%s\n' 2>/dev/null)"; then
             # Fallback if streaming fails
-            eval "temp_array=(\"\${${array_name}[@]}\")" &>/dev/null || {
+            eval "temp_array=(\"\${${array_name}[@]}\")" >/dev/null 2>&1 || {
                 printf ''
                 return 1
             }
@@ -3757,6 +3707,7 @@ Bisu::normalize_array() {
 # Usage:
 #   Bisu::array_splice "array_name" "quantity"            # removes from start
 #   Bisu::array_splice "array_name" "position" "quantity" # removes from position
+# TODO: improve performance
 Bisu::array_splice() {
     local array_name pos qty array_count i idx tmp_name kv_str
 
@@ -3853,6 +3804,7 @@ Bisu::array_splice() {
 # Usage:
 #   Bisu::array_set "array_name" key1 val1 [key2 val2 ...]
 # Returns 0 on success, 1 on failure
+# TODO: improve performance
 Bisu::array_set() {
     local arr_name key val is_assoc tmp_assoc tmp_ref num_keys sorted_idx idx i IFS_bak kv_dump
 
@@ -3952,6 +3904,7 @@ Bisu::array_set() {
 # Usage:
 #   Bisu::array_get "array_name" key1 [key2 ...]
 # Returns 0 on success (prints value), 1 on failure (prints nothing)
+# TODO: improve performance
 Bisu::array_get() {
     local arr_name key val is_assoc idx
 
@@ -5570,191 +5523,31 @@ Bisu::is_bisu_file() {
     return 0
 }
 
-# Method: Bisu::normalize_iso_datetime v2
+# Method: Bisu::normalize_iso_datetime v4
 Bisu::normalize_iso_datetime() {
-    input="$(Bisu::trim "$1")"
-    if [ -z "$input" ]; then
-        printf '%s' "INVALID"
+    local s d
+
+    s=${1-}
+    [ -n "$s" ] || return 1
+
+    s=${s#"${s%%[![:space:]]*}"}
+    s=${s%"${s##*[![:space:]]}"}
+
+    case $s in
+    ????-??-??[Tt][0-9]*) s=${s:0:10}T${s:11} ;;
+    ????-??-??[0-9]*) s=${s:0:10}" ${s:10}" ;;
+    esac
+
+    local date_command="date"
+    if LC_ALL=C date -u -d '1970-01-01 00:00:00' +%s >/dev/null 2>&1; then
+        date_command="date"
+    elif command -v gdate >/dev/null 2>&1 && LC_ALL=C gdate -u -d '1970-01-01 00:00:00' +%s >/dev/null 2>&1; then
+        date_command="gdate"
+    else
         return 1
     fi
 
-    raw="$(printf '%s' "$input" | tr -cd '[:alnum:]: T/.-')"
-    if [ -z "$raw" ]; then
-        printf '%s' "INVALID"
-        return 1
-    fi
-
-    is_utc_time="false"
-    case "$raw" in
-    *Z) is_utc_time="true" ;;
-    esac
-
-    spaced="$(printf '%s' "$raw" | tr 'T' ' ')"
-    set -- $spaced
-    date_token="$1"
-    time_token="$2"
-
-    if [ -z "$date_token" ]; then
-        printf '%s' "INVALID"
-        return 1
-    fi
-
-    case "$date_token" in
-    *Z)
-        is_utc_time="true"
-        date_token="${date_token%Z}"
-        ;;
-    esac
-
-    case "$time_token" in
-    *Z)
-        is_utc_time="true"
-        time_token="${time_token%Z}"
-        ;;
-    esac
-
-    y=""
-    m=""
-    d=""
-
-    case "$date_token" in
-    20[0-9][0-9][-./][0-1][0-9][-./][0-3][0-9])
-        old_ifs="$IFS"
-        IFS='-./'
-        set -- $date_token
-        IFS="$old_ifs"
-        y="$1"
-        m="$2"
-        d="$3"
-        ;;
-    [0-3][0-9].[0-1][0-9].20[0-9][0-9])
-        old_ifs="$IFS"
-        IFS='.'
-        set -- $date_token
-        IFS="$old_ifs"
-        d="$1"
-        m="$2"
-        y="$3"
-        ;;
-    [0-1][0-9][-/.][0-3][0-9])
-        y="$(date '+%Y')"
-        old_ifs="$IFS"
-        IFS='-./'
-        set -- $date_token
-        IFS="$old_ifs"
-        m="$1"
-        d="$2"
-        ;;
-    20[0-9][0-9][0-1][0-9][0-3][0-9]*)
-        rest="${date_token#????}"
-        y="${date_token%"$rest"}"
-
-        rest="${date_token#????}"
-        rest="${rest#??}"
-        m="${date_token#????}"
-        m="${m%"$rest"}"
-
-        rest="${date_token#??????}"
-        d="${date_token#??????}"
-        d="${d%"${d#??}"}"
-
-        if [ -z "$time_token" ]; then
-            time_token="${date_token#????????}"
-        fi
-        ;;
-    *)
-        printf '%s' "INVALID"
-        return 1
-        ;;
-    esac
-
-    case "$m" in
-    01 | 03 | 05 | 07 | 08 | 10 | 12)
-        case "$d" in
-        0[1-9] | [12][0-9] | 3[01]) ;;
-        *)
-            printf '%s' "INVALID"
-            return 1
-            ;;
-        esac
-        ;;
-    04 | 06 | 09 | 11)
-        case "$d" in
-        0[1-9] | [12][0-9] | 30) ;;
-        *)
-            printf '%s' "INVALID"
-            return 1
-            ;;
-        esac
-        ;;
-    02)
-        leap_year="false"
-        if [ $((y % 4)) -eq 0 ] && { [ $((y % 100)) -ne 0 ] || [ $((y % 400)) -eq 0 ]; }; then
-            leap_year="true"
-        fi
-
-        if [ "$leap_year" = "true" ]; then
-            case "$d" in
-            0[1-9] | 1[0-9] | 2[0-9]) ;;
-            *)
-                printf '%s' "INVALID"
-                return 1
-                ;;
-            esac
-        else
-            case "$d" in
-            0[1-9] | 1[0-9] | 2[0-8]) ;;
-            *)
-                printf '%s' "INVALID"
-                return 1
-                ;;
-            esac
-        fi
-        ;;
-    *)
-        printf '%s' "INVALID"
-        return 1
-        ;;
-    esac
-
-    case "$time_token" in
-    "")
-        time_token="00:00:00"
-        ;;
-    [0-1][0-9]:[0-5][0-9] | 2[0-3]:[0-5][0-9])
-        time_token="${time_token}:00"
-        ;;
-    [0-1][0-9]:[0-5][0-9]:[0-5][0-9] | 2[0-3]:[0-5][0-9]:[0-5][0-9])
-        :
-        ;;
-    [0-1][0-9][0-5][0-9][0-5][0-9] | 2[0-3][0-5][0-9][0-5][0-9])
-        rest="${time_token#??}"
-        h="${time_token%"$rest"}"
-
-        rest="${time_token#??}"
-        rest="${rest#??}"
-        m="${time_token#??}"
-        m="${m%"$rest"}"
-
-        rest="${time_token#????}"
-        s="${time_token#????}"
-        s="${s%"${s#??}"}"
-
-        time_token="${h}:${m}:${s}"
-        ;;
-    *)
-        printf '%s' "INVALID"
-        return 1
-        ;;
-    esac
-
-    formatted_time="${y}-${m}-${d}T${time_token}"
-
-    case "$is_utc_time" in
-    true) formatted_time="${formatted_time}Z" ;;
-    esac
-
-    printf '%s' "$formatted_time"
+    LC_ALL=C "$date_command" -u -d "$s" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || return 1
     return 0
 }
 
@@ -5763,9 +5556,6 @@ Bisu::normalize_iso_datetime() {
 Bisu::is_valid_datetime() {
     datetime="$(Bisu::normalize_iso_datetime "$1")"
     case "$datetime" in
-    INVALID)
-        return 1
-        ;;
     [0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]) ;;
     [0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z) ;;
     *)
@@ -5854,6 +5644,237 @@ Bisu::is_valid_datetime() {
         ;;
     esac
 
+    return 0
+}
+
+# To generate a UNIX timestamp
+# Usage:
+#   Bisu::timestamp
+#   Bisu::timestamp <unit>
+#
+# Units:
+#   seconds
+#   milliseconds
+#   microseconds
+#   nanoseconds
+Bisu::timestamp() {
+    unit=${1:-seconds}
+
+    case "$unit" in
+    seconds | s)
+        if [ -n "${EPOCHSECONDS-}" ]; then
+            printf '%s\n' "$EPOCHSECONDS"
+        else
+            date '+%s'
+        fi
+        return 0
+        ;;
+
+    milliseconds | ms)
+        if [ -n "${EPOCHREALTIME-}" ]; then
+            sec=${EPOCHREALTIME%%.*}
+            frac=${EPOCHREALTIME#*.}
+
+            case $frac in
+            "$EPOCHREALTIME") frac=000000 ;;
+            esac
+
+            frac=${frac}000000
+            frac=${frac:0:6}
+
+            case $frac in
+            '' | *[!0-9]*)
+                printf ''
+                return 1
+                ;;
+            esac
+
+            printf '%s%03d\n' "$sec" "$((10#$frac / 1000))"
+            return 0
+        fi
+
+        timestamp=$(date '+%s%3N' 2>/dev/null)
+        case $timestamp in
+        *N* | '')
+            printf ''
+            return 1
+            ;;
+        esac
+
+        printf '%s\n' "$timestamp"
+        return 0
+        ;;
+
+    microseconds | us)
+        if [ -n "${EPOCHREALTIME-}" ]; then
+            sec=${EPOCHREALTIME%%.*}
+            frac=${EPOCHREALTIME#*.}
+
+            case $frac in
+            "$EPOCHREALTIME") frac=000000 ;;
+            esac
+
+            frac=${frac}000000
+            frac=${frac:0:6}
+
+            case $frac in
+            '' | *[!0-9]*)
+                printf ''
+                return 1
+                ;;
+            esac
+
+            printf '%s%06d\n' "$sec" "$((10#$frac))"
+            return 0
+        fi
+
+        timestamp=$(date '+%s%6N' 2>/dev/null)
+        case $timestamp in
+        *N* | '')
+            printf ''
+            return 1
+            ;;
+        esac
+
+        printf '%s\n' "$timestamp"
+        return 0
+        ;;
+
+    nanoseconds | ns)
+        timestamp=$(date '+%s%N' 2>/dev/null)
+        case $timestamp in
+        *N* | '')
+            printf ''
+            return 1
+            ;;
+        esac
+
+        printf '%s\n' "$timestamp"
+        return 0
+        ;;
+
+    *)
+        printf ''
+        return 1
+        ;;
+    esac
+}
+
+# alias of Bisu::timestamp
+Bisu::now() {
+    Bisu::timestamp "$1"
+}
+
+# To convert a UNIX timestamp into datetime
+# Usage:
+#   Bisu::datetime <timestamp> [use_iso8601]
+#
+# Examples:
+#   Bisu::datetime 1717699200
+#   Bisu::datetime 1717699200 true
+#
+# Outputs:
+#   2024-06-06 00:00:00
+#   2024-06-06T00:00:00Z
+Bisu::datetime() {
+    local timestamp
+    local use_iso8601
+    local formatted_time
+
+    use_iso8601=$(Bisu::trim "${2:-false}")
+    Bisu::normalize_bool "use_iso8601" 0
+
+    timestamp=$(Bisu::trim "${2:-}")
+    [[ "$timestamp" == '' ]] && timestamp=$(Bisu::timestamp)
+    Bisu::is_posi_int "$timestamp" || {
+        printf ''
+        return 1
+    }
+
+    formatted_time="$(printf '%(%Y-%m-%d %H:%M:%S)T' "$timestamp" 2>/dev/null)"
+    if [ -z "$formatted_time" ]; then
+        printf ''
+        return 1
+    fi
+
+    case "$use_iso8601" in
+    true)
+        formatted_time="${formatted_time% *}T${formatted_time#* }Z"
+        ;;
+    esac
+
+    printf '%s' "$formatted_time"
+    return 0
+}
+
+# To generate a static ISO-like date
+# Usage:
+#   Bisu::date [timestamp]
+#
+# Examples:
+#   Bisu::date
+#   Bisu::date 1717699200
+#
+# Outputs:
+#   2024-06-06
+Bisu::date() {
+    local timestamp
+    local formatted_date
+
+    timestamp=$(Bisu::trim "${1:-}")
+    [[ "$timestamp" == '' ]] && timestamp=$(Bisu::timestamp)
+    Bisu::is_posi_int "$timestamp" || {
+        printf ''
+        return 1
+    }
+
+    formatted_date="$(printf '%(%Y-%m-%d)T' "$timestamp" 2>/dev/null)"
+    if [ -z "$formatted_date" ]; then
+        printf ''
+        return 1
+    fi
+
+    printf '%s' "$formatted_date"
+    return 0
+}
+
+# To generate a static 24-hour formatted time
+# Usage:
+#   Bisu::time [timestamp]
+#
+# Examples:
+#   Bisu::time
+#   Bisu::time 1717699200
+#
+# Outputs:
+#   15:26:30
+Bisu::time() {
+    local show_sec
+    local timestamp
+    local formatted_time
+
+    show_sec=$(Bisu::trim "$1")
+    Bisu::normalize_bool "show_sec" 1
+
+    timestamp=$(Bisu::trim "${2:-}")
+    [[ "$timestamp" == '' ]] && timestamp=$(Bisu::timestamp)
+    Bisu::is_posi_int "$timestamp" || {
+        printf ''
+        return 1
+    }
+
+    if [[ "$show_sec" == "true" ]]; then
+        formatted_time="$(printf '%(%H:%M:%S)T' "$timestamp" 2>/dev/null)"
+    else
+        formatted_time="$(printf '%(%H:%M)T' "$timestamp" 2>/dev/null)"
+    fi
+
+    if [ -z "$formatted_time" ]; then
+        printf ''
+        return 1
+    fi
+
+    printf '%s' "$formatted_time"
     return 0
 }
 
@@ -6097,10 +6118,10 @@ Bisu::is_valid_filename() {
     return 0
 }
 
-# Method: Bisu::get_os_info v1
+# Method: Bisu::get_os_info v2
 # Returns OS info in format: {name} v{major.minor.patch}
 Bisu::get_os_info() {
-    local os_info os_name os_version uname_s uname_r uname_s_lc major minor patch rest
+    local os_info os_name os_version uname_s uname_r major minor patch rest
     os_info=${BISU_OS_INFO-}
     [ -n "$os_info" ] && {
         printf '%s' "$os_info"
@@ -6109,21 +6130,29 @@ Bisu::get_os_info() {
 
     uname_s=$(command uname -s 2>/dev/null) || return 1
     uname_r=$(command uname -r 2>/dev/null) || return 1
-    uname_s_lc=$(printf '%s' "$uname_s" | tr '[:upper:]' '[:lower:]') || return 1
 
     os_name=""
     os_version=""
 
-    case "$uname_s_lc" in
-    linux)
+    case "$uname_s" in
+    [Ll]inux* | [Dd]arwin* | [Ff]reebsd* | *[Bb][Ss][Dd]*)
+        :
+        ;;
+    *)
+        :
+        ;;
+    esac
+
+    case "$uname_s" in
+    [Ll]inux*)
         case "$uname_r" in
-        *Microsoft* | *microsoft*)
+        *[Mm]icrosoft*)
             os_name="wsl"
             os_version="$uname_r"
             ;;
         *)
-            if [ -r "/etc/os-release" ]; then
-                while IFS='=' read -r key val; do
+            if [ -r /etc/os-release ]; then
+                while IFS='=' read -r key val || [ -n "$key" ]; do
                     case "$key" in
                     ID)
                         os_name=${val#\"}
@@ -6134,13 +6163,13 @@ Bisu::get_os_info() {
                         os_version=${os_version%\"}
                         ;;
                     esac
-                done <"/etc/os-release"
+                done </etc/os-release
                 [ -n "$os_name" ] || os_name="linux"
                 [ -n "$os_version" ] || os_version="$uname_r"
-            elif [ -d "/data/data/com.termux" ] || grep -qi "android" "/proc/version" 2>/dev/null; then
+            elif [ -d /data/data/com.termux ] || grep -qi "android" /proc/version 2>/dev/null; then
                 os_name="android"
-                if command -v getprop &>/dev/null; then
-                    os_version=$(command getprop ro.build.version.release 2>/dev/null || printf '%s' '')
+                if command -v getprop >/dev/null 2>&1; then
+                    os_version=$(command getprop ro.build.version.release 2>/dev/null || :)
                 fi
                 [ -n "$os_version" ] || os_version="$uname_r"
             else
@@ -6150,18 +6179,18 @@ Bisu::get_os_info() {
             ;;
         esac
         ;;
-    darwin)
+    [Dd]arwin*)
         os_name="macos"
-        if command -v sw_vers &>/dev/null; then
-            os_version=$(command sw_vers -productVersion 2>/dev/null || printf '%s' '')
+        if command -v sw_vers >/dev/null 2>&1; then
+            os_version=$(command sw_vers -productVersion 2>/dev/null || :)
         fi
         [ -n "$os_version" ] || os_version="$uname_r"
         ;;
-    freebsd)
+    [Ff]reebsd*)
         os_name="freebsd"
         os_version="$uname_r"
         ;;
-    *bsd)
+    *[Bb][Ss][Dd]*)
         os_name="bsd"
         os_version="$uname_r"
         ;;
@@ -6236,7 +6265,7 @@ Bisu::get_os_version() {
     return 0
 }
 
-# Method: Bisu::get_kernel_info v1
+# Method: Bisu::get_kernel_info v2
 # Returns kernel info in format: {name} v{major.minor.patch}
 Bisu::get_kernel_info() {
     local kernel_info kernel_name kernel_version major minor patch rest
@@ -6246,15 +6275,20 @@ Bisu::get_kernel_info() {
         return 0
     }
 
-    kernel_name=$(command uname -s 2>/dev/null || printf '%s' '') || return 1
-    kernel_version=$(command uname -r 2>/dev/null || printf '%s' '') || return 1
+    kernel_name=$(command uname -s 2>/dev/null || :)
+    kernel_version=$(command uname -r 2>/dev/null || :)
 
     [ -n "$kernel_name" ] && [ -n "$kernel_version" ] || {
         printf '%s' "unknown"
         return 1
     }
 
-    kernel_name=$(printf '%s' "$kernel_name" | tr '[:upper:]' '[:lower:]')
+    case "$kernel_name" in
+    *[A-Z]*)
+        kernel_name="${kernel_name,,}"
+        ;;
+    esac
+
     case "$kernel_name" in
     linux | darwin | freebsd) ;;
     *bsd) kernel_name="bsd" ;;
@@ -6960,6 +6994,7 @@ Bisu::yaml_to_json() {
 #   $2  receiver array variable name (global associative array)
 # Returns:
 #   0 on success, 1 on failure. Prints nothing on stderr.
+# TODO: improve performance
 Bisu::yaml_to_array() {
     local input key value
     # If no argument is passed, read from stdin, otherwise handle the passed argument
@@ -7005,6 +7040,7 @@ Bisu::yaml_to_array() {
 #   $2  receiver array variable name (global associative array)
 # Returns:
 #   0 on success, 1 on failure. Prints nothing on stderr.
+# TODO: improve performance
 Bisu::json_to_array() {
     local input key value
     # If no argument is passed, read from stdin, otherwise handle the passed argument
@@ -7111,42 +7147,47 @@ Bisu::url_is_encoded() {
     return 0 # strict mode success
 }
 
+# Method: Bisu::urlencode v2
 # URL-encode a string safely using only POSIX/Bash 5 utilities
 # Usage: Bisu::urlencode "string"
 Bisu::urlencode() {
-    local str=$(Bisu::trim "$1")
+    local str i c ord hex output="" j utf8_bytes
+
+    str="$(Bisu::trim "$1")"
     [ -n "$str" ] || {
         printf ''
         return 1
     }
 
-    local i c hex output=""
-    local ord
-
-    # Iterate over each character in the string
     for ((i = 0; i < ${#str}; i++)); do
         c=${str:i:1}
 
-        # Detect non-ASCII characters safely using byte values
-        ord=$(printf '%d' "'$c") # Get ASCII/byte value of the character
-        if ((ord < 32 || ord > 126)); then
-            # Multi-byte UTF-8 handling
-            local utf8_bytes
-            utf8_bytes=$(printf '%s' "$c" | od -An -tx1 | tr -d ' \n')
-            for ((j = 0; j < ${#utf8_bytes}; j += 2)); do
-                hex=${utf8_bytes:j:2}
-                output+="%${hex^^}"
-            done
-            continue
-        fi
-
-        # Unreserved characters remain as-is
         case "$c" in
-        [A-Za-z0-9.~_-]) output+="$c" ;;
-        # Percent encode everything else
+        [A-Za-z0-9.~_-])
+            output+="$c"
+            ;;
         *)
-            ord=$(printf '%d' "'$c")
-            output+=$(printf '%%%02X' "$ord")
+            ord=$(printf '%d' "'$c" 2>/dev/null)
+
+            case "$ord" in
+            '' | *[!0-9]*)
+                utf8_bytes=$(printf '%s' "$c" | od -An -tx1 2>/dev/null | tr -d ' \n')
+                for ((j = 0; j < ${#utf8_bytes}; j += 2)); do
+                    hex=${utf8_bytes:j:2}
+                    output+="%${hex^^}"
+                done
+                ;;
+            *)
+                case "$ord" in
+                [0-9])
+                    output+=$(printf '%%%02X' "$ord")
+                    ;;
+                *)
+                    output+=$(printf '%%%02X' "$ord")
+                    ;;
+                esac
+                ;;
+            esac
             ;;
         esac
     done
@@ -7503,17 +7544,17 @@ Bisu::reliable_curl() {
     local expected_sig_string=""
     if Bisu::is_file "$output_file" && [ -n "$CURL_FILE_HASH" ]; then
         if [[ "$CURL_FILE_HASH_ALGO" == "md5" ]]; then
-            expected_sig_string=$(Bisu::md5_file "$output_file")
+            expected_sig_string=$(Bisu::hash_file_md5 "$output_file")
         elif [[ "$CURL_FILE_HASH_ALGO" == "sha1" ]]; then
-            expected_sig_string=$(Bisu::sha1_file "$output_file")
+            expected_sig_string=$(Bisu::hash_file_sha1 "$output_file")
         elif [[ "$CURL_FILE_HASH_ALGO" == "sha224" ]]; then
-            expected_sig_string=$(Bisu::sha224_file "$output_file")
+            expected_sig_string=$(Bisu::hash_file_sha224 "$output_file")
         elif [[ "$CURL_FILE_HASH_ALGO" == "sha256" ]]; then
-            expected_sig_string=$(Bisu::sha256_file "$output_file")
+            expected_sig_string=$(Bisu::hash_file_sha256 "$output_file")
         elif [[ "$CURL_FILE_HASH_ALGO" == "sha384" ]]; then
-            expected_sig_string=$(Bisu::sha384_file "$output_file")
+            expected_sig_string=$(Bisu::hash_file_sha384 "$output_file")
         elif [[ "$CURL_FILE_HASH_ALGO" == "sha512" ]]; then
-            expected_sig_string=$(Bisu::sha512_file "$output_file")
+            expected_sig_string=$(Bisu::hash_file_sha512 "$output_file")
         fi
 
         if [[ "$expected_sig_string" == "$CURL_FILE_HASH" ]]; then
@@ -7724,29 +7765,22 @@ Bisu::reliable_curl() {
     return 0
 }
 
+# Method: Bisu::nanoid v2
 # Generate a secure, URL-friendly nanoID-like string matching strict nanoID standards.
 # Usage: Bisu::nanoid [length] [case_mode: lowercase|uppercase|mixed]
 # Defaults: length=21, case_mode=mixed
 Bisu::nanoid() {
-    local length case_mode alphabet alpha_len result i=0
-    local threshold num_bytes random_str byte_array array_len k=0 num_attempts=0
-    local extra_factor=3 max_attempts=100
+    local LC_ALL=C length case_mode alphabet alpha_len result i=0
+    local threshold byte byte_val idx num_attempts=0 max_attempts=100
 
-    # Parse and validate length
     length=${1:-21}
     length=$(Bisu::trim "$length")
-    if ! Bisu::is_posi_int "$length"; then
-        length=21
-    fi
+    Bisu::is_posi_int "$length" || length=21
 
-    # Parse and validate case_mode
     case_mode=${2:-mixed}
     case_mode=$(Bisu::trim "$case_mode")
-    if ! Bisu::in_array "$case_mode" "lowercase" "uppercase" "mixed"; then
-        case_mode=mixed
-    fi
+    Bisu::in_array "$case_mode" "lowercase" "uppercase" "mixed" || case_mode=mixed
 
-    # Apply case transformation
     case $case_mode in
     lowercase)
         alphabet='abcdefghijklmnopqrstuvwxyz'
@@ -7755,117 +7789,138 @@ Bisu::nanoid() {
         alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZ'
         ;;
     mixed)
-        # Base alphabet (64 chars: 0-9, a-z, A-Z, _-)
         alphabet='0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-'
         ;;
     esac
 
     alpha_len=${#alphabet}
-    if [[ $alpha_len -eq 0 ]]; then
-        Bisu::error_log "Invalid nanoid alphabet." "⚠️"
-        printf ''
-        return 1
-    fi
+    [ "$alpha_len" -gt 0 ] || return 1
 
-    # Compute threshold for unbiased rejection sampling (nanoID standard)
     threshold=$(((256 / alpha_len) * alpha_len))
 
-    # Batch-generate random bytes (secure from /dev/urandom)
-    num_bytes=$((length * extra_factor))
-    random_str=$(dd if=/dev/urandom bs=1 count=$num_bytes 2>/dev/null | od -An -tu1 2>/dev/null | tr -s ' \n' ' ')
-    IFS=' ' read -ra byte_array <<<"$random_str"
-    array_len=${#byte_array[@]}
+    exec 3</dev/urandom || return 1
 
-    # Build result with rejection sampling for uniformity
-    while [[ $i -lt $length ]]; do
-        # Regenerate if exhausted (rare)
-        if [[ $k -ge $array_len ]]; then
-            local additional=$(((length - i) * extra_factor))
-            random_str=$(dd if=/dev/urandom bs=1 count=$additional 2>/dev/null | od -An -tu1 2>/dev/null | tr -s ' \n' ' ')
-            IFS=' ' read -ra additional_bytes <<<"$random_str"
-            byte_array+=("${additional_bytes[@]}")
-            array_len=${#byte_array[@]}
-            if [[ $array_len -eq $k ]]; then
-                Bisu::error_log "Failed to generate random bytes for nanoid." "⚠️"
-                printf ''
-                return 1
-            fi
-        fi
+    while [ "$i" -lt "$length" ]; do
+        IFS= read -r -N 1 -u 3 byte || {
+            exec 3<&-
+            printf ''
+            return 1
+        }
 
-        local byte=${byte_array[$k]}
-        ((k++))
+        [ -n "$byte" ] || continue
 
-        # Reject for unbiased distribution
-        if [[ $byte -ge $threshold ]]; then
-            continue
-        fi
+        printf -v byte_val '%d' "'$byte" || {
+            exec 3<&-
+            printf ''
+            return 1
+        }
 
-        local idx=$((byte % alpha_len))
-        result+="${alphabet:$idx:1}"
-        ((i++))
-        ((num_attempts++))
+        [ "$byte_val" -lt "$threshold" ] || continue
 
-        # Safety limit on attempts
-        if [[ $num_attempts -gt $((max_attempts * length)) ]]; then
-            Bisu::error_log "Excessive attempts generating ID of nanoid; Attempt limit: ${max_attempts}" "⚠️"
+        idx=$((byte_val % alpha_len))
+        result="${result}${alphabet:idx:1}"
+        i=$((i + 1))
+
+        num_attempts=$((num_attempts + 1))
+        if [ "$num_attempts" -gt $((max_attempts * length)) ]; then
+            exec 3<&-
             printf ''
             return 1
         fi
     done
 
+    exec 3<&-
     printf '%s\n' "$result"
     return 0
 }
 
+# Method: Bisu::uuidv4 v2
 # Generate a secure random UUIDv4 (128 bits)
 Bisu::uuidv4() {
-    local uuidv4=""
-    # Use /dev/urandom to generate random data and format as hex
-    uuidv4=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | awk '{print tolower($0)}' 2>/dev/null)
-    uuidv4=$(Bisu::trim "$uuidv4")
+    local i byte hex uuid
+    local -a b
 
-    if [ -z "$uuidv4" ]; then
-        uuidv4=$(uuidgen | tr -d '-' | awk '{print tolower($0)}' 2>/dev/null) || {
-            printf ''
-            return 1
-        }
-    fi
-
-    printf '%s' "$uuidv4"
-    return 0
-}
-
-# Function to convert hex to string
-Bisu::hex2str() {
-    local hex_string=$(Bisu::trim "$1")
-    printf '%s' "$hex_string" | tr -d '[:space:]' | xxd -r -p || {
-        printf ''
-        return 1
+    uuid=${BISU_UUIDV4-}
+    [ -n "$uuid" ] && {
+        printf '%s' "$uuid"
+        return 0
     }
 
+    exec 3</dev/urandom || return 1
+
+    for i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        IFS= read -r -n1 -u3 byte || {
+            exec 3<&-
+            return 1
+        }
+        printf -v b[i] '%d' "'$byte"
+    done
+
+    exec 3<&-
+
+    # UUIDv4 version (byte 6 high nibble = 4)
+    b[6]=$(((b[6] & 0x0f) | 0x40))
+
+    # UUID variant (byte 8 = 10xx)
+    b[8]=$(((b[8] & 0x3f) | 0x80))
+
+    uuid=""
+
+    for i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        printf -v hex '%02x' "${b[i]}"
+        uuid="${uuid}${hex}"
+    done
+
+    [ -n "$uuid" ] || return 1
+
+    BISU_UUIDV4="$uuid"
+    printf '%s' "$uuid"
     return 0
 }
 
+# Method: Bisu::str2hex v2
 # Function to convert string to hex
 Bisu::str2hex() {
-    local input_string=$(Bisu::trim "$1")
-    local having_space=$(Bisu::trim "$2")
-    Bisu::in_array "$having_space" "true" "false" || having_space="true"
+    local LC_ALL=C input_string having_space result="" i c hex space=""
 
-    local result=""
+    input_string="${1-}"
+    having_space="$(Bisu::trim "${2-}")"
+    Bisu::normalize_bool "having_space" 1
 
-    result=$(printf '%s' "$input_string" | xxd -p | tr -d '[:space:]' || printf '') || {
-        printf ''
-        return 1
-    }
-    if [[ "$having_space" == "true" ]] && [ -n "$result" ]; then
-        result=$(printf '%s\n' "$result" | awk '{ gsub(/(..)/, "& "); print }' 2>/dev/null) || {
-            printf ''
-            return 1
-        }
-    fi
+    [ "$having_space" = "true" ] && space=' '
+
+    for ((i = 0; i < ${#input_string}; i++)); do
+        c=${input_string:i:1}
+        printf -v hex '%02x' "'$c" || return 1
+        result+="$hex"
+        [ -n "$space" ] && result+="$space"
+    done
+
+    [ -n "$space" ] && result=${result%"$space"}
 
     printf '%s' "$result"
+    return 0
+}
+
+# Method: Bisu::hex2str v2
+# Function to convert hex to string
+Bisu::hex2str() {
+    local hex_string len i pair
+    hex_string=$(Bisu::str_replace " " "" "$1")
+
+    [ -n "$hex_string" ] || {
+        printf ''
+        return 0
+    }
+
+    [[ $hex_string =~ ^([0-9a-f]{2})+$ ]] || return 1
+
+    len=${#hex_string}
+    for ((i = 0; i < len; i += 2)); do
+        pair=${hex_string:i:2}
+        printf '%b' "\\x$pair"
+    done
+
     return 0
 }
 
@@ -8423,7 +8478,7 @@ Bisu::hanging_process() {
         return 1
     }
 
-    wait "$pid" &>/dev/null
+    wait "$pid" >/dev/null 2>&1
     local status=$?
     Bisu::is_nn_int "$status" || {
         return 1
@@ -8449,10 +8504,10 @@ Bisu::exit_with_commands() {
         fi
         {
             eval "$val" | tee -a -- "$(Bisu::current_log_file)" &
-            disown %+ &>/dev/null
+            disown %+ >/dev/null 2>&1
         } &
-        &>/dev/null
-        disown %+ &>/dev/null
+        >/dev/null 2>&1
+        disown %+ >/dev/null 2>&1
     done
 
     Bisu::log_msg "⌛️ ${util_name}: Quitting..." "true"
@@ -8470,22 +8525,42 @@ Bisu::atomic_mutex_lock() {
     return 0
 }
 
-# set lock flag for flock
-Bisu::lock_set() {
+# set lock flag
+Bisu::set_lock_flag() {
     [ "$BISU_LOCK_HELD" -eq 1 ] || BISU_LOCK_HELD=1
     return 0
 }
 
-# check lock flag for flock
-Bisu::lock_is_set() {
-    [ "$BISU_LOCK_HELD" -eq 1 ] || return 1
+# unset lock flag
+Bisu::unset_lock_flag() {
+    [ "$BISU_LOCK_HELD" -eq 0 ] || BISU_LOCK_HELD=0
     return 0
 }
 
+# check lock flag
+Bisu::lock_flag_is_set() {
+    [ "$BISU_LOCK_HELD" -eq 1 ] && return 0
+    Bisu::test_path_attrs "$(Bisu::current_lock_file)" "fr" && return 0
+    return 1
+}
+
 # set BISU start flag
-Bisu::bisu_start_flag() {
+Bisu::set_start_flag() {
     [ "$BISU_START_FLAG" -eq 1 ] || BISU_START_FLAG=1
     return 0
+}
+
+# check BISU start flag
+Bisu::start_flag_is_set() {
+    [ "$BISU_START_FLAG" -eq 1 ] || return 1
+    return 0
+}
+
+# keep referencing lock file
+Bisu::referencing_lock() {
+    (coproc BISU_LOCK_FILE {
+        tail -f /dev/null 1>&2
+    }) &
 }
 
 # ──────────────────────────────────────────────────────────────
@@ -8494,18 +8569,15 @@ Bisu::bisu_start_flag() {
 Bisu::acquire_lock() {
     local lock_file=$(Bisu::current_lock_file)
     [ -n "$lock_file" ] || Bisu::error_exit "Failed to acquire 🔒 lock(1)"
-    exec 200>"$lock_file" 2>/dev/null || Bisu::error_exit "Cannot open 🔒 lock file: $lock_file"
+    Bisu::lock_flag_is_set && Bisu::error_exit "An instance is locking at: $lock_file" 1 "🔒"
 
-    if ! flock -x -n 200 2>/dev/null; then
-        Bisu::error_exit "An instance is running: $lock_file" 1 "🔒"
-    fi
-    if flock -x -n 200 2>/dev/null; then
-        Bisu::lock_set
-    fi
-    Bisu::lock_is_set || {
+    exec 200>"$lock_file" 2>/dev/null && Bisu::set_lock_flag
+    if Bisu::lock_flag_is_set; then
+        Bisu::referencing_lock
+    else
         Bisu::saferm "$lock_file"
         Bisu::error_exit "Failed to acquire 🔒 lock(2)"
-    }
+    fi
 
     echo "$BISU_CU_PID" >&200
     return 0
@@ -8515,7 +8587,7 @@ Bisu::acquire_lock() {
 # Robust singleton flock clean – works everywhere
 # ──────────────────────────────────────────────────────────────
 Bisu::release_lock() {
-    Bisu::lock_is_set || return 0
+    Bisu::lock_flag_is_set || return 0
     local lock_file=$(Bisu::current_lock_file)
     # Unlock + close fd 200, this automatically removes the kernel lock
     flock -u 200 2>/dev/null && {
@@ -8590,9 +8662,9 @@ Bisu::exec_when_quit() {
     return 0
 }
 
-# verify utility's sig
+# verify bisu's sig
 Bisu::verify_sig() {
-    Bisu::normalize_bool "BISU_VERIFY_SIG"
+    Bisu::normalize_bool "BISU_VERIFY_SIG" 0
     [[ "$BISU_VERIFY_SIG" == "true" ]] && {
         local sig_status=$(Bisu::verify_sig_file "$(Bisu::bisu_file_path).asc" "$(Bisu::bisu_file_path)")
         sig_status=$(Bisu::strtoupper "$sig_status")
@@ -8600,8 +8672,11 @@ Bisu::verify_sig() {
             Bisu::error_exit "Invalid bisu signature, signature specific error: ${sig_status}"
         }
     }
+}
 
-    Bisu::normalize_bool "BISU_CU_VERIFY_SIG"
+# verify utility's sig
+Bisu::cu_verify_sig() {
+    Bisu::normalize_bool "BISU_CU_VERIFY_SIG" 0
     [[ "$BISU_CU_VERIFY_SIG" == "true" ]] && {
         local sig_status=$(Bisu::verify_sig_file "$(Bisu::current_file_path).asc" "$(Bisu::current_file_path)")
         sig_status=$(Bisu::strtoupper "$sig_status")
@@ -9086,7 +9161,7 @@ Bisu::continuous_exec() {
 # set guard for importing act
 Bisu::set_source_guard() {
     # Only install once
-    if declare -F __source_guard &>/dev/null; then
+    if declare -F __source_guard >/dev/null 2>&1; then
         return 0
     fi
 
@@ -9125,11 +9200,11 @@ Bisu::on_signal_exit() {
     local exit_code=$?
     Bisu::is_nn_int "$exit_code" || exit_code=1
     Bisu::revert_title &
-    disown %+ &>/dev/null
+    disown %+ >/dev/null 2>&1
 
-    if Bisu::lock_is_set; then
+    if Bisu::lock_flag_is_set; then
         Bisu::exit_with_commands &
-        disown %+ &>/dev/null
+        disown %+ >/dev/null 2>&1
     fi
 
     exit $exit_code
@@ -9195,7 +9270,7 @@ Bisu::autorun_start() {
                     continue
                 }
             } &
-            disown %+ &>/dev/null
+            disown %+ >/dev/null 2>&1
 
             Bisu::log_msg "✅ Autorun command done: $command" "true"
         done
@@ -9206,9 +9281,9 @@ Bisu::autorun_start() {
 
 # Utility elapsed time
 Bisu::execution_time() {
-    Bisu::is_posi_numeric "$BISU_START_TIME" || BISU_START_TIME=$(Bisu::time_ms)
+    Bisu::is_posi_numeric "$BISU_START_TIME" || BISU_START_TIME=$(Bisu::timestamp 'ms')
     if Bisu::debug_mode_on; then
-        local execution_time=$(echo "($(Bisu::time_ms) - $BISU_START_TIME)" | bc)
+        local execution_time=$(echo "($(Bisu::timestamp 'ms') - $BISU_START_TIME)" | bc)
         local fg_color="\033[32m"
         [ $execution_time -lt 600 ] 2>/dev/null || fg_color="\033[93m"
         echo -e "${fg_color}Elapsed: ${execution_time} ms\033[0m"
@@ -9218,9 +9293,9 @@ Bisu::execution_time() {
 # Function to Bisu::initialize BISU
 Bisu::initialize() {
     # prepare for the start and set the prevention for reinitialization
-    BISU_START_TIME=$(Bisu::time_ms)
-    [ "$BISU_START_FLAG" -eq 0 ] || return 0
-    Bisu::bisu_start_flag
+    BISU_START_TIME=$(Bisu::timestamp 'ms')
+    Bisu::start_flag_is_set && return 0
+    Bisu::set_start_flag
     # order#1 set source guard
     Bisu::set_source_guard
     # order#2 check dependencies
@@ -9231,6 +9306,7 @@ Bisu::initialize() {
     Bisu::load_required_scripts
     # order#5 integrate operations
     Bisu::integrate_ops
+    return 0
 }
 
 # Execute a command when Bisu::quit
@@ -9253,9 +9329,8 @@ Bisu::callfunc() {
         Bisu::is_func "$func" || Bisu::error_exit "Function '$func' does not exist."
     }
 
-    local params=$(Bisu::string_join "current_args" ' ')
+    local params="\"$(Bisu::string_join "current_args" '" "')\""
     local output=""
-
     Bisu::safe_callfunc "$func" $(printf '%s ' "$params") | {
         output=$(Bisu::trim "$(cat)")
         [ -n "$output" ] || output="(empty result)"
@@ -9344,7 +9419,15 @@ Bisu::integrate_ops() {
         fi
     fi
 
-    Bisu::in_array "$action" "install" || Bisu::verify_sig
+    Bisu::in_array "$action" "install" || {
+        if Bisu::is_bisu_file; then
+            Bisu::verify_sig
+        else
+            Bisu::verify_sig
+            Bisu::cu_verify_sig
+        fi
+    }
+
     Bisu::set_action "$action"
     Bisu::autorun_start
 
@@ -9458,41 +9541,30 @@ Bisu::install_script() {
         Bisu::log_msg "Your previous installation is being backed up to: $script_backup_path"
     fi
 
-    local verify_sig sig_file sig_file_target_path sig_filename
-    if Bisu::is_bisu_file; then
-        verify_sig="$BISU_VERIFY_SIG"
-    else
-        verify_sig="$BISU_CU_VERIFY_SIG"
-    fi
+    local sig_file sig_file_target_path sig_filename
+    sig_file="${current_file_path}.asc"
+    sig_filename=$(basename "$sig_file")
+    sig_file_target_path="${target_path}.asc"
+    if ! Bisu::is_file "$sig_file"; then
+        local sig_file_url
+        if Bisu::is_bisu_file; then
+            sig_file_url=$(Bisu::trim "$BISU_ASC_FILE_URL")
+        else
+            sig_file_url=$(Bisu::trim "$BISU_CU_ASC_FILE_URL")
+        fi
 
-    Bisu::normalize_bool "verify_sig" "false"
-    if [[ "$verify_sig" == "true" ]]; then
-        sig_file="${current_file_path}.asc"
-        sig_filename=$(basename "$sig_file")
-        sig_file_target_path="${target_path}.asc"
-        if ! Bisu::is_file "$sig_file"; then
-            local sig_file_url
-            if Bisu::is_bisu_file; then
-                sig_file_url=$(Bisu::trim "$BISU_ASC_FILE_URL")
-            else
-                sig_file_url=$(Bisu::trim "$BISU_CU_ASC_FILE_URL")
-            fi
-
-            if Bisu::is_valid_url "$sig_file_url"; then
-                CURL_RETRIES=5
-                CURL_RETRY_DELAY=3
-                local status_code=$(Bisu::reliable_curl "$sig_file_url" "./${sig_file}")
-                [[ "$status_code" == "200" ]] || Bisu::error_exit "Failed to install $current_filename"
-            fi
+        if Bisu::is_valid_url "$sig_file_url"; then
+            CURL_RETRIES=5
+            CURL_RETRY_DELAY=3
+            local status_code=$(Bisu::reliable_curl "$sig_file_url" "./${sig_file}")
+            [[ "$status_code" == "200" ]] || Bisu::error_exit "Failed to install $current_filename"
         fi
     fi
 
-    if [[ "$verify_sig" == "true" ]]; then
-        Bisu::is_file "$sig_file" || Bisu::error_exit "Failed to install $current_filename"
-        Bisu::verify_sig
+    Bisu::is_file "$sig_file" && {
         Bisu::log_msg "Moving $sig_filename to path: $sig_file_target_path"
         Bisu::move_file "$sig_file" "$sig_file_target_path" || Bisu::error_exit "Failed to install ${current_filename}[2], please check for permissions."
-    fi
+    }
     Bisu::log_msg "Moving $current_filename to path: $target_path"
     Bisu::move_file "$current_file_path" "$target_path" || Bisu::error_exit "Failed to install ${current_filename}[1], please check for permissions."
     Bisu::log_msg "Done."
